@@ -2,6 +2,7 @@
 
 Commands: /xpsetup, /rank, /leaderboard, /xpadd, /xpremove,
 /xpreset, /xpsync, /xpimporthistory, /xpgif, /xptest.
+Voice: /xpvoicesetup, /xpvoicejoin, /xpvoiceleave.
 
 The historical importer awards 5 XP per eligible historic message (up to 2,000
 messages per text channel per run), and records message IDs to avoid duplicates.
@@ -11,12 +12,13 @@ It cannot see deleted messages or inaccessible channels.
 import asyncio
 import logging
 import random
+import time
 from urllib.parse import urlparse
 from datetime import datetime, timedelta, timezone
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 log = logging.getLogger(__name__)
 LIVE_COOLDOWN = timedelta(seconds=15)
@@ -165,10 +167,106 @@ class ImportConfirmView(discord.ui.View):
         await interaction.response.edit_message(content="History import cancelled.", view=None)
 
 
+
+class VoiceChannelSelect(discord.ui.ChannelSelect):
+    def __init__(self):
+        super().__init__(
+            placeholder="Replace the approved voice channel list",
+            channel_types=[discord.ChannelType.voice], min_values=0, max_values=25,
+            row=0)
+
+    async def callback(self, interaction: discord.Interaction):
+        ids = [channel.id for channel in self.values]
+        await interaction.response.defer(ephemeral=True)
+        await self.view.cog.bot.db.execute(
+            "UPDATE xp_voice_settings SET channel_ids=$2 WHERE guild_id=$1",
+            interaction.guild_id, ids)
+        await self.view.cog.reload_voice_settings(interaction.guild_id)
+        await interaction.followup.send(
+            "Approved voice channels: " + (", ".join(f"<#{i}>" for i in ids) or "None."),
+            ephemeral=True)
+
+
+class VoiceRatesModal(discord.ui.Modal, title="Voice XP rates (per minute)"):
+    def __init__(self, view, settings):
+        super().__init__()
+        self.panel = view
+        self.muted = discord.ui.TextInput(
+            label="Muted / listening XP", default=str(settings["muted_rate"]), max_length=4)
+        self.unmuted = discord.ui.TextInput(
+            label="Unmuted participation XP", default=str(settings["unmuted_rate"]), max_length=4)
+        self.speaking = discord.ui.TextInput(
+            label="Extra XP for speaking", default=str(settings["speaking_rate"]), max_length=4)
+        self.minimum = discord.ui.TextInput(
+            label="Minimum eligible humans in call", default=str(settings["min_members"]), max_length=2)
+        for item in (self.muted, self.unmuted, self.speaking, self.minimum):
+            self.add_item(item)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not await self.panel.interaction_check(interaction):
+            return
+        try:
+            muted, unmuted, speaking, minimum = (
+                int(item.value) for item in (self.muted, self.unmuted, self.speaking, self.minimum))
+            if not (0 <= muted <= unmuted <= 1000 and 0 <= speaking <= 1000 and 2 <= minimum <= 99):
+                raise ValueError
+        except ValueError:
+            return await interaction.response.send_message(
+                "Enter whole numbers: XP rates 0–1000, muted ≤ unmuted; minimum 2–99.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
+        cog = self.panel.cog
+        await cog.bot.db.execute("""
+            UPDATE xp_voice_settings SET muted_rate=$2, unmuted_rate=$3,
+                speaking_rate=$4, min_members=$5 WHERE guild_id=$1
+        """, interaction.guild_id, muted, unmuted, speaking, minimum)
+        await cog.reload_voice_settings(interaction.guild_id)
+        await interaction.followup.send("Voice XP rates saved.", ephemeral=True)
+
+
+class VoiceXPSetupView(discord.ui.View):
+    def __init__(self, cog, owner_id):
+        super().__init__(timeout=600)
+        self.cog, self.owner_id = cog, owner_id
+        self.add_item(VoiceChannelSelect())
+
+    async def interaction_check(self, interaction):
+        if (interaction.guild is None or interaction.user.id != self.owner_id
+                or not interaction.user.guild_permissions.administrator):
+            await interaction.response.send_message(
+                "Only the administrator who opened this panel can use it.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Toggle voice XP", style=discord.ButtonStyle.success, row=1)
+    async def toggle(self, interaction, button):
+        await interaction.response.defer(ephemeral=True)
+        await self.cog.bot.db.execute(
+            "UPDATE xp_voice_settings SET enabled=NOT enabled WHERE guild_id=$1", interaction.guild_id)
+        settings = await self.cog.reload_voice_settings(interaction.guild_id)
+        await interaction.followup.send(
+            f"Voice XP is now **{'enabled' if settings['enabled'] else 'disabled'}**.", ephemeral=True)
+
+    @discord.ui.button(label="Change XP rates", style=discord.ButtonStyle.primary, row=1)
+    async def rates(self, interaction, button):
+        settings = self.cog._voice_settings[interaction.guild_id]
+        await interaction.response.send_modal(VoiceRatesModal(self, settings))
+
+    @discord.ui.button(label="Show settings", style=discord.ButtonStyle.secondary, row=1)
+    async def show(self, interaction, button):
+        await interaction.response.send_message(
+            self.cog.voice_settings_text(interaction.guild_id), ephemeral=True)
+
+
 class XP(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self._import_locks = set()
+        self._voice_settings = {}
+        self._voice_previous = {}
+        self._voice_pending = {}
+        self._voice_monitors = {}
+        self._voice_joining = set()
+        self._voice_last_tick = None
 
     async def cog_load(self):
         await self.bot.db.execute("""
@@ -218,6 +316,304 @@ class XP(commands.Cog):
         """)
         await self.bot.db.execute(
             "CREATE INDEX IF NOT EXISTS xp_members_leaderboard_idx ON xp_members(guild_id, xp DESC)")
+
+        # Separate settings table: all existing XP data and text rates are unchanged.
+        await self.bot.db.execute("""
+            CREATE TABLE IF NOT EXISTS xp_voice_settings (
+                guild_id BIGINT PRIMARY KEY,
+                enabled BOOLEAN NOT NULL DEFAULT FALSE,
+                channel_ids BIGINT[] NOT NULL DEFAULT '{}',
+                muted_rate INTEGER NOT NULL DEFAULT 10,
+                unmuted_rate INTEGER NOT NULL DEFAULT 120,
+                speaking_rate INTEGER NOT NULL DEFAULT 100,
+                min_members INTEGER NOT NULL DEFAULT 2
+            )
+        """)
+        for row in await self.bot.db.fetch("SELECT * FROM xp_voice_settings"):
+            self._voice_settings[row["guild_id"]] = dict(row)
+        if not self.bot.intents.voice_states:
+            log.warning("Voice XP requires Intents.voice_states = True in the bot startup file.")
+        self.sample_voice_xp.start()
+        self.flush_voice_xp.start()
+
+    async def cog_unload(self):
+        self.sample_voice_xp.cancel()
+        self.flush_voice_xp.cancel()
+        for guild_id in list(self._voice_monitors):
+            await self.stop_voice_monitor(guild_id)
+
+    async def reload_voice_settings(self, guild_id):
+        await self.bot.db.execute(
+            "INSERT INTO xp_voice_settings(guild_id) VALUES($1) ON CONFLICT DO NOTHING", guild_id)
+        row = await self.bot.db.fetchrow(
+            "SELECT * FROM xp_voice_settings WHERE guild_id=$1", guild_id)
+        self._voice_settings[guild_id] = dict(row)
+        # Break continuity whenever configuration changes. Already-earned XP is kept.
+        self._voice_previous = {
+            key: sample for key, sample in self._voice_previous.items() if key[0] != guild_id}
+        owned = self._voice_monitors.get(guild_id)
+        if owned and not self.voice_channel_allowed(owned[0].channel, row):
+            await self.stop_voice_monitor(guild_id)
+        return self._voice_settings[guild_id]
+
+    @staticmethod
+    def voice_channel_allowed(channel, settings):
+        return bool(settings and settings["enabled"] and isinstance(channel, discord.VoiceChannel)
+                    and channel.id in settings["channel_ids"]
+                    and channel.id != getattr(channel.guild.afk_channel, "id", None))
+
+    @staticmethod
+    def voice_eligible(member, channel):
+        state = member.voice
+        return bool(not member.bot and state and state.channel == channel
+                    and not state.self_deaf and not state.deaf)
+
+    def voice_settings_text(self, guild_id):
+        s = self._voice_settings[guild_id]
+        channels = ", ".join(f"<#{i}>" for i in s["channel_ids"]) or "None"
+        monitor = self._voice_monitors.get(guild_id)
+        active = monitor and monitor[0].is_connected() and monitor[0].is_listening()
+        return (
+            "**Pillow Palace — Voice XP settings**\n"
+            f"Enabled: **{'Yes' if s['enabled'] else 'No'}**\n"
+            f"Approved channels: {channels}\n"
+            f"Muted: **{s['muted_rate']} XP/min**\n"
+            f"Unmuted: **{s['unmuted_rate']} XP/min**\n"
+            f"Speaking bonus: up to **{s['speaking_rate']} XP/min**\n"
+            f"Minimum non-deafened humans: **{s['min_members']}**\n"
+            f"Speaking monitor: {f'<#{monitor[1]}>' if active else 'Off'}\n"
+            "The channel selector replaces the entire approved list. "
+            "Use /xpvoicejoin and /xpvoiceleave to start or stop the speaking bonus. "
+            "Presence XP does not require the bot to join.")
+
+    @app_commands.command(name="xpvoicesetup", description="Configure approved voice channels and XP rates (admin).")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
+    async def xpvoicesetup(self, interaction: discord.Interaction):
+        await self.reload_voice_settings(interaction.guild_id)
+        await interaction.response.send_message(
+            self.voice_settings_text(interaction.guild_id),
+            view=VoiceXPSetupView(self, interaction.user.id), ephemeral=True)
+
+    @app_commands.command(name="xpvoicejoin", description="Start speaking XP in an approved voice channel (admin).")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
+    @app_commands.describe(channel="Approved voice channel to monitor")
+    async def xpvoicejoin(self, interaction: discord.Interaction, channel: discord.VoiceChannel):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        gid = interaction.guild_id
+        if gid in self._voice_joining:
+            return await interaction.followup.send("A voice connection is already being started.", ephemeral=True)
+        self._voice_joining.add(gid)
+        vc = None
+        try:
+            settings = self._voice_settings.get(gid) or await self.reload_voice_settings(gid)
+            if not self.voice_channel_allowed(channel, settings):
+                return await interaction.followup.send("Enable voice XP and approve that channel in /xpvoicesetup first.", ephemeral=True)
+            # Do not interrupt a music or other voice feature.
+            if interaction.guild.voice_client is not None:
+                return await interaction.followup.send("The bot is already connected to voice. Stop its current voice feature first.", ephemeral=True)
+            try:
+                from discord.ext import voice_recv
+            except ImportError:
+                return await interaction.followup.send(
+                    "Speaking detection needs a DAVE-compatible discord-ext-voice-recv extension. "
+                    "Normal voice XP is still available.", ephemeral=True)
+            perms = channel.permissions_for(interaction.guild.me)
+            if not (perms.view_channel and perms.connect and perms.send_messages):
+                return await interaction.followup.send("I need View Channel, Connect and Send Messages in that voice channel.", ephemeral=True)
+            # Participants receive a visible notice before voice activity monitoring begins.
+            await channel.send(
+                "🎙️ **Voice XP speaking monitor is starting.** "
+                "The bot estimates time transmitting microphone audio for bonus XP. "
+                "It does not record, transcribe or save your audio. "
+                "Muted listening and ordinary unmuted XP work without speaking detection. "
+                "An administrator can stop this with /xpvoiceleave.",
+                allowed_mentions=discord.AllowedMentions.none())
+
+            class ActivityOnlySink(voice_recv.AudioSink):
+                def __init__(self):
+                    super().__init__()
+
+                def wants_opus(self):
+                    return True  # No PCM decoding or speech recognition needed.
+
+                def write(self, user, data):
+                    # VoiceRecvClient tracks incoming activity; discard all audio packets.
+                    pass
+
+                def cleanup(self):
+                    pass
+
+            vc = await channel.connect(cls=voice_recv.VoiceRecvClient, self_deaf=False,
+                                       self_mute=True, timeout=20, reconnect=False)
+            if not self.voice_channel_allowed(vc.channel, self._voice_settings.get(gid)) or vc.channel.id != channel.id:
+                await vc.disconnect(force=True)
+                return await interaction.followup.send("The channel is no longer approved; monitor cancelled.", ephemeral=True)
+            vc.listen(ActivityOnlySink())
+            self._voice_monitors[gid] = (vc, channel.id)
+            await interaction.followup.send(
+                f"Speaking bonus started in {channel.mention}. "
+                "Other approved channels continue to earn normal voice XP.", ephemeral=True)
+        except Exception:
+            log.exception("Failed to start speaking XP for guild %s", gid)
+            self._voice_monitors.pop(gid, None)
+            if vc is not None:
+                try:
+                    await vc.disconnect(force=True)
+                except Exception:
+                    log.exception("Could not clean up voice client")
+            await interaction.followup.send(
+                "Could not start the speaking monitor. Check voice dependencies, permissions and the bot logs. "
+                "Normal voice XP is unaffected.", ephemeral=True)
+        finally:
+            self._voice_joining.discard(gid)
+
+    async def stop_voice_monitor(self, guild_id):
+        owned = self._voice_monitors.pop(guild_id, None)
+        if owned is None:
+            return False
+        vc, _ = owned
+        try:
+            if vc.is_listening():
+                vc.stop_listening()
+        except Exception:
+            log.exception("Could not stop XP voice listener")
+        try:
+            await vc.disconnect(force=True)
+        except Exception:
+            log.exception("Could not disconnect XP voice monitor")
+        return True
+
+    @app_commands.command(name="xpvoiceleave", description="Stop the speaking monitor (admin).")
+    @app_commands.guild_only()
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.checks.has_permissions(administrator=True)
+    async def xpvoiceleave(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        if interaction.guild_id in self._voice_joining:
+            return await interaction.followup.send("The monitor is still connecting. Try again shortly.", ephemeral=True)
+        stopped = await self.stop_voice_monitor(interaction.guild_id)
+        await interaction.followup.send(
+            "Speaking monitor stopped; normal voice XP continues." if stopped
+            else "There is no XP speaking monitor in this server.", ephemeral=True)
+
+    @commands.Cog.listener()
+    async def on_voice_state_update(self, member, before, after):
+        # Never credit a partial sample across joins/moves/mute/deafen transitions.
+        changed = (before.channel != after.channel or before.self_mute != after.self_mute
+                   or before.mute != after.mute or before.self_deaf != after.self_deaf
+                   or before.deaf != after.deaf)
+        if not changed:
+            return
+        self._voice_previous.pop((member.guild.id, member.id), None)
+        # Break samples for the whole channel when the human count may have changed.
+        if not member.bot and (before.channel != after.channel or before.self_deaf != after.self_deaf
+                               or before.deaf != after.deaf):
+            affected = {c.id for c in (before.channel, after.channel) if c is not None}
+            for key, sample in list(self._voice_previous.items()):
+                if key[0] == member.guild.id and sample[0] in affected:
+                    self._voice_previous.pop(key, None)
+        if self.bot.user and member.id == self.bot.user.id:
+            owned = self._voice_monitors.get(member.guild.id)
+            if owned and (after.channel is None or after.channel.id != owned[1] or after.self_deaf or after.deaf):
+                await self.stop_voice_monitor(member.guild.id)
+
+    @tasks.loop(seconds=1)
+    async def sample_voice_xp(self):
+        now = time.monotonic()
+        last, self._voice_last_tick = self._voice_last_tick, now
+        if not self.bot.is_ready():
+            self._voice_previous.clear()
+            return
+        if last is None or not 0.5 <= now - last <= 2:
+            self._voice_previous.clear()
+        current = {}
+        for guild in self.bot.guilds:
+            settings = self._voice_settings.get(guild.id)
+            if not settings or not settings["enabled"]:
+                continue
+            owned = self._voice_monitors.get(guild.id)
+            monitor = None
+            if owned:
+                vc, target = owned
+                if (vc.is_connected() and vc.is_listening()
+                        and getattr(vc.channel, "id", None) == target
+                        and self.voice_channel_allowed(vc.channel, settings)):
+                    monitor = vc
+                else:
+                    # Stop if the listener failed, disconnected or moved.
+                    log.warning("XP speaking monitor stopped in guild %s; base voice XP continues", guild.id)
+                    await self.stop_voice_monitor(guild.id)
+            for channel_id in settings["channel_ids"]:
+                channel = guild.get_channel(channel_id)
+                if not self.voice_channel_allowed(channel, settings):
+                    continue
+                eligible = [m for m in channel.members if self.voice_eligible(m, channel)]
+                if len(eligible) < settings["min_members"]:
+                    continue
+                for member in eligible:
+                    key = (guild.id, member.id)
+                    muted = member.voice.self_mute or member.voice.mute
+                    speaking = False
+                    if not muted and monitor is not None and monitor.channel == channel:
+                        try:
+                            speaking = bool(monitor.get_speaking(member))
+                        except Exception:
+                            # A failed speaking check never stops base XP.
+                            speaking = False
+                    current[key] = (channel.id, muted, speaking)
+                    previous = self._voice_previous.get(key)
+                    if previous is None or previous[:2] != current[key][:2]:
+                        continue
+                    # One unit = 1/60 XP; count stable one-second observations, not downtime.
+                    rate = settings["muted_rate"] if muted else settings["unmuted_rate"]
+                    if speaking:
+                        rate += settings["speaking_rate"]
+                    if rate:
+                        self._voice_pending[key] = self._voice_pending.get(key, 0) + rate
+        self._voice_previous = current
+
+    @sample_voice_xp.before_loop
+    async def before_voice_sampling(self):
+        await self.bot.wait_until_ready()
+
+    @tasks.loop(seconds=60)
+    async def flush_voice_xp(self):
+        # Snapshot before awaits; new samples can accumulate independently during DB writes.
+        pending, self._voice_pending = self._voice_pending, {}
+        for key, units in pending.items():
+            amount, remainder = divmod(units, 60)
+            if remainder and key in self._voice_previous:
+                self._voice_pending[key] = self._voice_pending.get(key, 0) + remainder
+            if not amount:
+                continue
+            guild_id, user_id = key
+            try:
+                # Do not alter last_award: the existing message cooldown is independent.
+                row = await self.bot.db.fetchrow("""
+                    INSERT INTO xp_members(guild_id,user_id,xp) VALUES($1,$2,$3)
+                    ON CONFLICT(guild_id,user_id) DO UPDATE SET xp=xp_members.xp+EXCLUDED.xp
+                    RETURNING xp
+                """, guild_id, user_id, amount)
+                guild = self.bot.get_guild(guild_id)
+                member = guild.get_member(user_id) if guild else None
+                if member and row:
+                    new_xp = int(row["xp"])
+                    old_level = level_for_xp(max(0, new_xp - amount))
+                    new_level = level_for_xp(new_xp)
+                    if new_level > old_level:
+                        await self.apply_reward_role(member, new_level)
+                        await self.announce_level(member, old_level, new_level)
+            except Exception:
+                # Never retry an ambiguous write and risk counting it twice.
+                log.exception("Voice XP award or level notification failed for %s/%s", guild_id, user_id)
+
+    @flush_voice_xp.before_loop
+    async def before_voice_flush(self):
+        await self.bot.wait_until_ready()
 
     async def ensure_settings(self, guild_id):
         await self.bot.db.execute(
@@ -442,7 +838,7 @@ class XP(commands.Cog):
             "**Pillow Palace XP settings**\nSelect a level (5–100) and an existing role, then Save reward. "
             "Choose a text channel for level-up announcements. Only the highest earned reward role is kept. "
             "Members can continue levelling beyond 100 and retain the Level 100 reward. "
-            "Use `/xpgif` to set GIF links and `/xptest` to preview announcements.",
+            "Use `/xpgif` to set GIF links and `/xptest` to preview announcements. Use `/xpvoicesetup` for voice XP.",
             view=XPSetupView(self, interaction.user.id), ephemeral=True)
 
     @app_commands.command(name="rank", description="Show a member's XP level and progress.")
@@ -481,11 +877,16 @@ class XP(commands.Cog):
         old = await self.bot.db.fetchrow(
             "SELECT xp FROM xp_members WHERE guild_id=$1 AND user_id=$2", member.guild.id, member.id)
         old_xp = int(old['xp']) if old else 0
-        new_xp = 0 if reset else max(0, old_xp + delta)
-        await self.bot.db.execute("""
-            INSERT INTO xp_members(guild_id,user_id,xp) VALUES($1,$2,$3)
-            ON CONFLICT(guild_id,user_id) DO UPDATE SET xp=EXCLUDED.xp
-        """, member.guild.id, member.id, new_xp)
+        change = 0 if reset else delta
+        row = await self.bot.db.fetchrow("""
+            INSERT INTO xp_members(guild_id,user_id,xp) VALUES($1,$2,GREATEST(0::BIGINT,$3::BIGINT))
+            ON CONFLICT(guild_id,user_id) DO UPDATE SET
+                xp=CASE WHEN $4::BOOLEAN THEN 0 ELSE GREATEST(0::BIGINT,xp_members.xp+$3::BIGINT) END
+            RETURNING xp
+        """, member.guild.id, member.id, change, reset)
+        new_xp = int(row["xp"])
+        if reset:
+            self._voice_pending.pop((member.guild.id, member.id), None)
         await self.apply_reward_role(member, level_for_xp(new_xp))
         return old_xp, new_xp
 
